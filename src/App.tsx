@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -138,6 +138,36 @@ interface NonAGradeRow {
   power?: string; // 功率档
 }
 
+interface UnifiedBoxItem {
+  boxNo: string;
+  location: string;
+  grade: string;
+  power: string;
+  orderNo: string;
+  customerName: string;
+}
+
+interface OrderLocationStat {
+  location: string;
+  count: number;
+  grades: string[];
+  powers: string[];
+  boxNos: string[];
+}
+
+interface BoxLookupResult {
+  queryBoxNo: string;
+  found: boolean;
+  matchedBoxes: UnifiedBoxItem[];
+  orderNo: string;
+  customerName: string;
+  currentLoc: string;
+  grade: string;
+  power: string;
+  sameOrderTotalBoxes: number;
+  sameOrderLocations: OrderLocationStat[];
+}
+
 // 仓库基准全量库位序列（严格按用户指定顺序）：
 const PREDEFINED_LOCATIONS: string[] = (() => {
   const list: string[] = [];
@@ -269,29 +299,82 @@ const cleanHeaderStr = (h: any): string => {
     .replace(/[\s_\-\.\(\)\[\]（）:#/]/g, '');
 };
 
+const isGradeAValue = (gradeVal: string): boolean => {
+  const rawUpper = String(gradeVal || '').trim().toUpperCase();
+  const cleanGrade = rawUpper.replace(/[\s\-_]/g, '');
+  if (!cleanGrade) return false;
+  if (
+    cleanGrade === 'A' ||
+    cleanGrade === 'A级' ||
+    cleanGrade === 'A等级' ||
+    cleanGrade === 'A品' ||
+    cleanGrade === 'A类' ||
+    cleanGrade === 'GRADEA' ||
+    cleanGrade === 'AGRADE' ||
+    cleanGrade === 'CLASSA' ||
+    cleanGrade === 'A+' ||
+    cleanGrade.startsWith('A+') ||
+    /^A\d+$/.test(cleanGrade)
+  ) {
+    return true;
+  }
+  return /^A[\s\-_]/.test(rawUpper);
+};
+
 const findBoxColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact primary Box No headers (Chinese & English)
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw === '箱号' || raw === '箱码' || raw === '箱' || raw.includes('箱号') || raw.includes('箱码')) return true;
-    if (['boxno', 'boxnumber', 'boxnum', 'boxid', 'boxcode', 'box', 'cartonno', 'cartonnumber', 'carton', 'caseno', 'packageno', 'ctnno', 'ctn', 'barcode', 'serialno'].includes(clean)) return true;
+    if (raw === '箱号' || raw === '箱码' || raw === '箱') return true;
+    if (['boxno', 'boxnumber', 'boxnum', 'boxid', 'boxcode', 'box', 'cartonno', 'cartonnumber', 'carton', 'caseno', 'packageno', 'ctnno', 'ctn', 'serialno'].includes(clean)) return true;
+    return false;
+  });
+  if (idx !== -1) return idx;
+
+  // Pass 2: Compound Box headers excluding grade/qty/barcode-count columns
+  idx = headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (clean.includes('grade') || clean.includes('qty') || clean.includes('count') || clean.includes('quantity') || raw.includes('等级') || raw.includes('条码数')) {
+      return false;
+    }
+    if (raw.includes('箱号') || raw.includes('箱码')) return true;
     if (clean.startsWith('box') && (clean.includes('no') || clean.includes('num') || clean.includes('id') || clean.includes('code'))) return true;
     return false;
   });
   if (idx !== -1) return idx;
 
+  // Pass 3: Fallback aliases (barcode or general box/carton substring)
+  idx = headers.findIndex(h => cleanHeaderStr(h) === 'barcode');
+  if (idx !== -1) return idx;
+
   return headers.findIndex(h => {
-    const clean = cleanHeaderStr(h);
-    return clean.includes('box') || clean.includes('carton') || clean.includes('ctn') || String(h).includes('箱');
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (clean.includes('grade') || clean.includes('qty') || clean.includes('count') || clean.includes('quantity') || raw.includes('等级') || raw.includes('条码')) {
+      return false;
+    }
+    return clean.includes('box') || clean.includes('carton') || clean.includes('ctn') || raw.includes('箱');
   });
 };
 
 const findLocationColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact primary Location headers
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw === '库位名称' || raw === '库位' || raw === '仓位' || raw === '货位' || raw === '储位' || raw.includes('库位') || raw.includes('仓位')) return true;
+    if (raw === '库位名称' || raw === '库位' || raw === '仓位' || raw === '货位' || raw === '储位') return true;
     if (['location', 'locationname', 'loc', 'locname', 'currentloc', 'storagelocation', 'storageloc', 'bin', 'binloc', 'binlocation', 'binno', 'rack', 'slot', 'warehouselocation', 'locno', 'position'].includes(clean)) return true;
+    return false;
+  });
+  if (idx !== -1) return idx;
+
+  // Pass 2: Prefixed or descriptive location headers
+  idx = headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (raw.includes('库位') || raw.includes('仓位') || raw.includes('货位') || raw.includes('储位')) return true;
     if (clean.startsWith('loc') && (clean.includes('name') || clean.includes('no') || clean.includes('id') || clean.length <= 4)) return true;
     return false;
   });
@@ -299,68 +382,132 @@ const findLocationColumnIndex = (headers: string[]): number => {
 
   return headers.findIndex(h => {
     const clean = cleanHeaderStr(h);
-    return clean.includes('location') || clean.includes('storage') || clean.includes('bin') || String(h).includes('库位') || String(h).includes('仓位');
+    return clean.includes('location') || clean.includes('storage') || clean.includes('bin');
   });
 };
 
 const findPowerColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact primary Power headers
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw.includes('功率') || raw.includes('瓦数')) return true;
-    if (['power', 'powergrade', 'powerclass', 'powerbin', 'powerlevel', 'powerw', 'wattage', 'watt', 'wp', 'pwr'].includes(clean)) return true;
-    if (clean.includes('power') || clean.includes('wattage')) return true;
+    if (raw === '功率档' || raw === '功率' || raw === '瓦数') return true;
+    if (['power', 'powergrade', 'powerclass', 'powerbin', 'powerlevel', 'powerw', 'wattage', 'watt', 'wp', 'pwr', 'pmax'].includes(clean)) return true;
     return false;
   });
-  return idx;
+  if (idx !== -1) return idx;
+
+  // Pass 2: Substring fallback
+  return headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    return raw.includes('功率') || raw.includes('瓦数') || clean.includes('power') || clean.includes('wattage');
+  });
 };
 
 const findOrderNoColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact Work Order / Sales Order headers
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw.includes('工单') || raw.includes('销售单') || raw.includes('生产单') || raw.includes('订单')) return true;
-    if (['orderno', 'ordernumber', 'order', 'salesorderno', 'salesorder', 'workorderno', 'workorder', 'wo', 'so', 'salesno', 'productionorder', 'joborder', 'jobno', 'ordercode'].includes(clean)) return true;
-    if (clean.includes('order') || clean.includes('workorder') || clean.includes('salesorder')) return true;
+    if (raw === '工单号' || raw === '销售单号' || raw === '生产单号' || raw === '工单' || raw === '销售单' || raw === '订单号') return true;
+    if (['workorderno', 'workorder', 'orderno', 'ordernumber', 'salesorderno', 'salesorder', 'productionorder', 'joborder', 'jobno', 'ordercode', 'wo', 'so', 'salesno', 'order'].includes(clean)) return true;
     return false;
   });
-  return idx;
+  if (idx !== -1) return idx;
+
+  // Pass 2: Specific Chinese/English order substrings (excluding dates/times/status/qty)
+  idx = headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (raw.includes('工单') || raw.includes('销售单') || raw.includes('生产单')) return true;
+    if (clean.includes('workorder') || clean.includes('salesorder') || clean.includes('productionorder')) return true;
+    return false;
+  });
+  if (idx !== -1) return idx;
+
+  return headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (clean.includes('date') || clean.includes('time') || clean.includes('status') || clean.includes('qty') || raw.includes('日期') || raw.includes('时间') || raw.includes('状态')) {
+      return false;
+    }
+    return raw.includes('订单') || clean.includes('order');
+  });
 };
 
 const findGradeColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact Grade headers (explicitly NOT Power Grade)
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw.includes('箱等级') || raw === '等级' || raw.includes('等级') || raw.includes('品级')) return true;
-    if (['grade', 'boxgrade', 'quality', 'qualitygrade', 'class', 'itemgrade', 'gradecode', 'level'].includes(clean)) return true;
-    if (clean.includes('grade') || clean.includes('quality')) return true;
+    if (raw === '箱等级' || raw === '等级' || raw === '品级') return true;
+    if (['boxgrade', 'grade', 'qualitygrade', 'itemgrade', 'gradecode', 'quality', 'class', 'level'].includes(clean)) return true;
     return false;
   });
-  return idx;
+  if (idx !== -1) return idx;
+
+  // Pass 2: Substring fallback explicitly excluding Power/Wattage columns (e.g. "Power Grade")
+  return headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (clean.includes('power') || clean.includes('watt') || raw.includes('功率') || raw.includes('瓦')) {
+      return false;
+    }
+    return raw.includes('等级') || raw.includes('品级') || clean.includes('grade') || clean.includes('quality');
+  });
 };
 
 const findBarcodeCountColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact Barcode Quantity headers
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw === '箱条码数' || raw.includes('箱条码数') || raw === '条码数' || raw.includes('条码数') || raw.includes('条码数量')) return true;
-    if (['barcodeqty', 'barcodecount', 'barcodequantity', 'barcodes', 'barcode', 'moduleqty', 'piececount', 'pieces', 'pcs', 'quantity', 'qty'].includes(clean)) return true;
+    if (raw === '箱条码数' || raw === '条码数' || raw === '条码数量') return true;
+    if (['barcodeqty', 'barcodecount', 'barcodequantity', 'barcodesqty', 'barcodenum', 'moduleqty', 'piececount', 'pieces', 'pcs', 'quantity', 'qty'].includes(clean)) return true;
+    return false;
+  });
+  if (idx !== -1) return idx;
+
+  // Pass 2: Compound barcode quantity substrings
+  idx = headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (raw.includes('条码数') || raw.includes('条码数量')) return true;
     if (clean.includes('barcode') && (clean.includes('qty') || clean.includes('count') || clean.includes('quantity') || clean.includes('num'))) return true;
     return false;
   });
-  return idx;
+  if (idx !== -1) return idx;
+
+  return headers.findIndex(h => ['barcodes', 'barcode'].includes(cleanHeaderStr(h)));
 };
 
 const findCustomerColumnIndex = (headers: string[]): number => {
+  // Pass 1: Exact Customer Name / Short Name headers
   let idx = headers.findIndex(h => {
     const raw = String(h || '').trim();
     const clean = cleanHeaderStr(raw);
-    if (raw.includes('客户') || raw.includes('简称')) return true;
-    if (['customer', 'customername', 'cust', 'client', 'clientname', 'account', 'customerdesc'].includes(clean)) return true;
-    if (clean.includes('customer') || clean.includes('client')) return true;
+    if (raw === '客户简称' || raw === '客户名称' || raw === '客户') return true;
+    if (['customername', 'customer', 'clientshortname', 'customershortname', 'customerabbr', 'clientname', 'client', 'cust', 'customerdesc', 'account'].includes(clean)) return true;
     return false;
   });
-  return idx;
+  if (idx !== -1) return idx;
+
+  // Pass 2: Descriptive customer substrings excluding Customer Code / ID
+  idx = headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    if (clean.includes('code') || clean.includes('id') || raw.includes('编号') || raw.includes('编码')) return false;
+    return raw.includes('客户') || raw.includes('简称') || clean.includes('customer') || clean.includes('client');
+  });
+  if (idx !== -1) return idx;
+
+  // Pass 3: Broad fallback
+  return headers.findIndex(h => {
+    const raw = String(h || '').trim();
+    const clean = cleanHeaderStr(raw);
+    return raw.includes('客户') || raw.includes('简称') || clean.includes('customer') || clean.includes('client');
+  });
 };
 
 /**
@@ -444,7 +591,9 @@ export default function App() {
   const [nonAGradeList, setNonAGradeList] = useState<NonAGradeRow[]>([]);
   const [nonAGradeFilter, setNonAGradeFilter] = useState<'ALL' | 'B' | 'F' | 'R' | 'OTHER'>('ALL');
   const [nonAGradeSearch, setNonAGradeSearch] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'location' | 'customer' | 'correction' | 'nonA'>('location');
+  const [activeTab, setActiveTab] = useState<'location' | 'customer' | 'correction' | 'nonA' | 'boxLookup'>('location');
+  const [boxLookupInput, setBoxLookupInput] = useState<string>('');
+  const [committedBoxLookupInput, setCommittedBoxLookupInput] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [fileName, setFileName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -456,6 +605,18 @@ export default function App() {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [lastSyncedCloudTime, setLastSyncedCloudTime] = useState<string | null>(null);
   const [isCloudSynced, setIsCloudSynced] = useState(false);
+
+  const dataRef = useRef<InventoryRow[]>([]);
+  const nonAGradeListRef = useRef<NonAGradeRow[]>([]);
+  const performAnalysisRef = useRef<((rows: InventoryRow[], currentMap?: Record<string, string>, nonARows?: NonAGradeRow[]) => void) | null>(null);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+
+  useEffect(() => {
+    nonAGradeListRef.current = nonAGradeList;
+  }, [nonAGradeList]);
 
   // 获取云端全部关系对照模板
   const fetchCloudMappings = useCallback(async (autoLoadIfEmpty = false) => {
@@ -523,6 +684,18 @@ export default function App() {
           
           const timeStr = loadedDoc.updatedAt ? new Date(loadedDoc.updatedAt).toLocaleTimeString() : '刚刚';
           setLastSyncedCloudTime(timeStr);
+
+          const updatedNonA = nonAGradeListRef.current.map(item => ({
+            ...item,
+            customerName: loadedMap[item.orderNo || ''] || '未映射客户'
+          }));
+          if (nonAGradeListRef.current.length > 0) {
+            nonAGradeListRef.current = updatedNonA;
+            setNonAGradeList(updatedNonA);
+          }
+          if (dataRef.current.length > 0 && performAnalysisRef.current) {
+            performAnalysisRef.current(dataRef.current, loadedMap, updatedNonA);
+          }
           
           setSaveSuccess(`☁️ 已自动为您加载云端最新的对照模型：${loadedDoc.mappingFileName || '未知文件名'}`);
           setTimeout(() => setSaveSuccess(null), 5000);
@@ -614,7 +787,7 @@ export default function App() {
 
     const updatedNonA = nonAGradeList.map(item => ({
       ...item,
-      customerName: mappingItem.orderCustomerMap[item.orderNo || ''] || item.customerName || '未映射客户'
+      customerName: mappingItem.orderCustomerMap[item.orderNo || ''] || '未映射客户'
     }));
     setNonAGradeList(updatedNonA);
 
@@ -704,8 +877,8 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = (e) => {
       try {
-        const bstr = e.target?.result;
-        const workbook = XLSX.read(bstr, { type: 'binary' });
+        const buf = e.target?.result as ArrayBuffer;
+        const workbook = XLSX.read(new Uint8Array(buf), { type: 'array' });
         const sheetName = workbook.SheetNames[0];
         const worksheet = workbook.Sheets[sheetName];
         
@@ -895,22 +1068,7 @@ export default function App() {
           }
 
           // 仅统计A等级: A, A等级, A级, Grade A, Class A, A-Grade, etc. (不区分大小写，支持中英文)
-          const cleanGrade = gradeVal.trim().toUpperCase().replace(/[\s\-_]/g, '');
-          const isGradeA = cleanGrade === 'A' || 
-                           cleanGrade === 'A级' || 
-                           cleanGrade === 'A等级' || 
-                           cleanGrade === 'A品' || 
-                           cleanGrade === 'A类' || 
-                           cleanGrade === 'GRADEA' ||
-                           cleanGrade === 'AGRADE' ||
-                           cleanGrade === 'CLASSA' ||
-                           cleanGrade === 'A+' ||
-                           cleanGrade.startsWith('A+') || 
-                           cleanGrade.startsWith('A-') || 
-                           cleanGrade.startsWith('A_') || 
-                           /^A\d+$/.test(cleanGrade) ||
-                           cleanGrade === 'A等级' ||
-                           cleanGrade === 'A-等级';
+          const isGradeA = isGradeAValue(gradeVal);
 
           if (!isGradeA) {
             nonAGradeCountLocal++;
@@ -968,12 +1126,11 @@ export default function App() {
           }
         });
 
-        // 统计 23 箱条码为 0 的箱子中 A 级 vs 非 A 级分布
+        // 统计条码为 0 的箱子中 A 级 vs 非 A 级分布
         let zeroBarcodeGradeACount = 0;
         let zeroBarcodeGradeNonACount = 0;
         zeroBarcodeListLocal.forEach(item => {
-          const g = item.grade.trim().toUpperCase();
-          if (g === 'A' || g === 'A级' || g === 'A等级' || g.startsWith('A')) {
+          if (isGradeAValue(item.grade)) {
             zeroBarcodeGradeACount++;
           } else {
             zeroBarcodeGradeNonACount++;
@@ -994,6 +1151,8 @@ export default function App() {
         };
         setAuditReport(report);
 
+        dataRef.current = parsedData;
+        nonAGradeListRef.current = nonAGradeListLocal;
         setData(parsedData);
         performAnalysis(parsedData, orderCustomerMap, nonAGradeListLocal);
       } catch (err) {
@@ -1007,7 +1166,7 @@ export default function App() {
       setError('文件读取失败');
       setIsProcessing(false);
     };
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
   };
 
   const processMappingFile = (file: File) => {
@@ -1015,8 +1174,8 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = (e) => {
       try {
-        const bstr = e.target?.result;
-        const workbook = XLSX.read(bstr, { type: 'binary' });
+        const buf = e.target?.result as ArrayBuffer;
+        const workbook = XLSX.read(new Uint8Array(buf), { type: 'array' });
         const sheetName = workbook.SheetNames[0];
         const worksheet = workbook.Sheets[sheetName];
         
@@ -1089,7 +1248,7 @@ export default function App() {
         
         const updatedNonA = nonAGradeList.map(item => ({
           ...item,
-          customerName: newMap[item.orderNo || ''] || item.customerName || '未映射客户'
+          customerName: newMap[item.orderNo || ''] || '未映射客户'
         }));
         setNonAGradeList(updatedNonA);
 
@@ -1101,7 +1260,7 @@ export default function App() {
         console.error(err);
       }
     };
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
   };
 
   const performAnalysis = (
@@ -1110,6 +1269,7 @@ export default function App() {
     nonARows: NonAGradeRow[] = nonAGradeList
   ) => {
     const locationMap: Record<string, Set<string | number>> = {};
+    const locationBoxCounts: Record<string, number> = {};
     // 功率检测：库位 -> { 功率档 -> [箱号] }
     const locationPowerData: Record<string, Record<string, Set<string>>> = {};
     // 客户监测：库位 -> { 客户名称 -> [箱号] }
@@ -1124,6 +1284,7 @@ export default function App() {
     // 1. 初始化固定的全量基准库位（保证无论是否有货均作为独立行展现，空置时数量显示为0）
     PREDEFINED_LOCATIONS.forEach(locName => {
       locationMap[locName] = new Set();
+      locationBoxCounts[locName] = 0;
       locationPowerData[locName] = {};
       locationCustomerData[locName] = {};
       locationOrderData[locName] = new Set();
@@ -1143,6 +1304,7 @@ export default function App() {
       
       if (!locationMap[loc]) {
         locationMap[loc] = new Set();
+        locationBoxCounts[loc] = 0;
         locationPowerData[loc] = {};
         locationCustomerData[loc] = {};
         locationOrderData[loc] = new Set();
@@ -1154,6 +1316,7 @@ export default function App() {
 
       boxPowerMap[boxStr] = power;
       locationMap[loc].add(boxStr);
+      locationBoxCounts[loc] = (locationBoxCounts[loc] || 0) + 1;
 
       activeBoxes.push({
         boxNo: boxStr,
@@ -1279,7 +1442,7 @@ export default function App() {
     rows.forEach(row => {
       const box = row['箱号'];
       if (box !== undefined && box !== null && String(box).trim() !== '') {
-        const boxStr = String(box);
+        const boxStr = String(box).trim();
         const orderNo = String(row['工单号'] || row['销售单号'] || '空单号').trim();
         const custName = currentMap[orderNo] || '未映射客户';
 
@@ -1390,6 +1553,16 @@ export default function App() {
       const cap = 18;
       const effectiveMoveCount = Math.max(1, Math.min(cap, moveCount));
 
+      // 未映射客户：暂不推荐目标库位，等待补全工单-客户映射后再处理
+      if (!customerName || customerName === '未映射客户') {
+        return {
+          recommendedLoc: 'Pending Mapping (暂不推荐)',
+          recommendationReason: 'Customer mapping missing — update mapping before relocating (工单尚未映射客户，暂不推荐目标库位)',
+          targetRecommendations: [],
+          moveCount: effectiveMoveCount
+        };
+      }
+
       const candidateList: Array<{
         l: string;
         cnt: number;
@@ -1407,7 +1580,7 @@ export default function App() {
         if (isInvalidTargetLocation(l)) return;
         if (l.toUpperCase().startsWith('H')) return; // H 库位专留非A级
 
-        const cnt = bSet.size;
+        const cnt = locationBoxCounts[l] ?? bSet.size;
         const avail = cap - cnt;
         if (avail < effectiveMoveCount) return; // 容量不足以同时容纳该组批次，避免超容
 
@@ -1420,12 +1593,12 @@ export default function App() {
         }
 
         // 若目标库位已有在库货物 (cnt > 0)
-        // 移入后严禁制造新的混客户、混功率，因此现有货物必须与待移入箱的客户、功率完全一致
+        // 移入后严禁制造新的混客户、混功率，且目标库位不能为“未映射客户”
         if (cnt > 0) {
           const currentTargetCust = customersInTarget[0];
           const currentTargetPower = powersInTarget[0];
-          if (currentTargetCust !== customerName || currentTargetPower !== power) {
-            return; // 目标库位有其它客户或其它功率，移入会导致混载，坚决排除！
+          if (!currentTargetCust || currentTargetCust === '未映射客户' || currentTargetCust !== customerName || currentTargetPower !== power) {
+            return; // 目标库位有其它客户、未映射客户或其它功率，坚决排除！
           }
         }
 
@@ -1569,6 +1742,16 @@ export default function App() {
       const cap = 14;
       const effectiveMoveCount = Math.max(1, Math.min(cap, moveCount));
 
+      // 未映射客户：暂不推荐目标库位，等待补全工单-客户映射后再处理
+      if (!customerName || customerName === '未映射客户') {
+        return {
+          recommendedLoc: 'Pending Mapping (暂不推荐)',
+          recommendationReason: 'Customer mapping missing — update mapping before relocating (工单尚未映射客户，暂不推荐目标库位)',
+          targetRecommendations: [],
+          moveCount: effectiveMoveCount
+        };
+      }
+
       const candidateList: Array<{
         l: string;
         cnt: number;
@@ -1595,10 +1778,11 @@ export default function App() {
           return;
         }
 
-        // 若已有库存，必须同等级；若有客户标识且不属于未映射客户，也必须同客户
+        // 若已有库存，必须同等级且同客户，同时排除未映射客户占用的 H 库位
         if (cnt > 0) {
           if (!info.grades.has(grade)) return;
-          if (customerName && customerName !== '未映射客户' && info.customers.size > 0 && !info.customers.has(customerName)) {
+          if (info.customers.has('未映射客户')) return;
+          if (info.customers.size > 0 && !info.customers.has(customerName)) {
             return;
           }
         }
@@ -1855,10 +2039,12 @@ export default function App() {
     setRelocationSuggestions(suggestions);
     setCustomerStats(stats);
   };
+  performAnalysisRef.current = performAnalysis;
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) processFile(file);
+    e.target.value = '';
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -1870,6 +2056,7 @@ export default function App() {
   const handleMappingFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) processMappingFile(file);
+    e.target.value = '';
   };
 
   const handleMappingDrop = (e: React.DragEvent) => {
@@ -2283,6 +2470,7 @@ export default function App() {
             .replace(/(\d+)箱/g, '$1 boxes')
             .replace('无可用库位 (No Match)', 'No Match')
             .replace('无可用H库位 (No H-Loc)', 'No H-Loc')
+            .replace('Pending Mapping (暂不推荐)', 'Pending Mapping')
         : 'No Match';
 
       const excelRow = worksheet.addRow({
@@ -2301,7 +2489,12 @@ export default function App() {
         if (colNumber === 4) {
           cell.font = { name: 'Arial', color: { argb: 'FFEF4444' }, bold: true, size: 9 };
         } else if (colNumber === 9) {
-          cell.font = { name: 'Arial', color: { argb: 'FF10B981' }, bold: true, size: 9 };
+          const targetColor = targetLocClean === 'Pending Mapping'
+            ? 'FFD97706'
+            : (targetLocClean === 'No Match' || targetLocClean === 'No H-Loc' || targetLocClean === 'No H-Loc Available')
+              ? 'FF64748B'
+              : 'FF10B981';
+          cell.font = { name: 'Arial', color: { argb: targetColor }, bold: true, size: 9 };
         } else {
           cell.font = { name: 'Arial', color: { argb: 'FF1E293B' }, size: 9 };
         }
@@ -2576,6 +2769,354 @@ export default function App() {
     }
   };
 
+  // 构建全量有效库存统一索引（包含 A 级品与非 A 级品）供“箱号查工单与同工单库位分布”使用
+  const unifiedInventoryIndex = useMemo(() => {
+    const boxMap = new Map<string, UnifiedBoxItem[]>();
+    const orderMapRaw = new Map<string, Map<string, { count: number; grades: Set<string>; powers: Set<string>; boxNos: string[] }>>();
+    const allItems: UnifiedBoxItem[] = [];
+
+    const addEntry = (item: UnifiedBoxItem) => {
+      allItems.push(item);
+      if (item.boxNo) {
+        const key = item.boxNo.trim().toUpperCase();
+        const existing = boxMap.get(key) || [];
+        existing.push(item);
+        boxMap.set(key, existing);
+      }
+
+      const cleanOrder = item.orderNo.trim();
+      if (cleanOrder && cleanOrder !== '空单号' && cleanOrder !== '-') {
+        let locMap = orderMapRaw.get(cleanOrder);
+        if (!locMap) {
+          locMap = new Map();
+          orderMapRaw.set(cleanOrder, locMap);
+        }
+        let stat = locMap.get(item.location);
+        if (!stat) {
+          stat = { count: 0, grades: new Set(), powers: new Set(), boxNos: [] };
+          locMap.set(item.location, stat);
+        }
+        stat.count++;
+        if (item.grade) stat.grades.add(item.grade);
+        if (item.power && item.power !== '未知') stat.powers.add(item.power);
+        if (item.boxNo) stat.boxNos.push(item.boxNo);
+      }
+    };
+
+    data.forEach((row) => {
+      const boxNo = String(row['箱号'] || '').trim();
+      if (!boxNo) return;
+      const loc = normalizeLocationName(row['库位名称']) || 'TBD';
+      const power = String(row['功率档'] || '未知').trim();
+      const orderNo = String(row['工单号'] || row['销售单号'] || '').trim();
+      const customerName = orderNo && orderCustomerMap[orderNo] ? orderCustomerMap[orderNo] : '未映射客户';
+
+      addEntry({
+        boxNo,
+        location: loc,
+        grade: 'A',
+        power,
+        orderNo,
+        customerName
+      });
+    });
+
+    nonAGradeList.forEach((item) => {
+      const boxNo = String(item.boxNo || '').trim();
+      if (!boxNo) return;
+      const loc = normalizeLocationName(item.location) || 'TBD';
+      const power = String(item.power || '未知').trim();
+      const orderNo = String(item.orderNo || '').trim();
+      const customerName = orderNo && orderCustomerMap[orderNo]
+        ? orderCustomerMap[orderNo]
+        : '未映射客户';
+
+      addEntry({
+        boxNo,
+        location: loc,
+        grade: item.grade || 'Non-A',
+        power,
+        orderNo,
+        customerName
+      });
+    });
+
+    const orderLocationsMap = new Map<string, OrderLocationStat[]>();
+    orderMapRaw.forEach((locMap, orderNo) => {
+      const list: OrderLocationStat[] = Array.from(locMap.entries()).map(([location, s]) => ({
+        location,
+        count: s.count,
+        grades: Array.from(s.grades).sort(),
+        powers: Array.from(s.powers).sort(),
+        boxNos: s.boxNos
+      }));
+      list.sort((a, b) => compareLocations(a.location, b.location));
+      orderLocationsMap.set(orderNo, list);
+    });
+
+    return {
+      boxMap,
+      orderLocationsMap,
+      totalCount: allItems.length
+    };
+  }, [data, nonAGradeList, orderCustomerMap]);
+
+  const handleBoxLookupFind = () => {
+    setCommittedBoxLookupInput(boxLookupInput);
+  };
+
+  const handleBoxLookupClear = () => {
+    setBoxLookupInput('');
+    setCommittedBoxLookupInput('');
+  };
+
+  // 解析已提交查询的单个或多个箱号（支持换行、空格、逗号、分号、制表符分隔，并自动保序去重）
+  const parsedBoxQueries = useMemo(() => {
+    const rawTokens = committedBoxLookupInput
+      .split(/[\r\n,，;；\t\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    rawTokens.forEach(token => {
+      const upper = token.toUpperCase();
+      if (!seen.has(upper)) {
+        seen.add(upper);
+        unique.push(token);
+      }
+    });
+    return unique;
+  }, [committedBoxLookupInput]);
+
+  // 实时计算查询结果（箱号 -> 工单号、客户、当前库位及同工单全库已存库位）
+  const boxLookupResults: BoxLookupResult[] = useMemo(() => {
+    return parsedBoxQueries.map((queryBoxNo) => {
+      const matches = unifiedInventoryIndex.boxMap.get(queryBoxNo.toUpperCase()) || [];
+      if (matches.length === 0) {
+        return {
+          queryBoxNo,
+          found: false,
+          matchedBoxes: [],
+          orderNo: '-',
+          customerName: '-',
+          currentLoc: '-',
+          grade: '-',
+          power: '-',
+          sameOrderTotalBoxes: 0,
+          sameOrderLocations: []
+        };
+      }
+
+      const primary = matches[0];
+      const uniqueLocs = Array.from(new Set(matches.map(m => m.location))).sort(compareLocations);
+      const uniqueGrades = Array.from(new Set(matches.map(m => m.grade)));
+      const uniquePowers = Array.from(new Set(matches.map(m => m.power)));
+      const orderNo = primary.orderNo && primary.orderNo !== '空单号' ? primary.orderNo : '';
+      const customerName = orderNo
+        ? (orderCustomerMap[orderNo] || primary.customerName || '未映射客户')
+        : '未映射客户';
+
+      const sameOrderLocations = orderNo
+        ? (unifiedInventoryIndex.orderLocationsMap.get(orderNo) || [])
+        : [];
+      const sameOrderTotalBoxes = sameOrderLocations.reduce((acc, item) => acc + item.count, 0);
+
+      return {
+        queryBoxNo: primary.boxNo || queryBoxNo,
+        found: true,
+        matchedBoxes: matches,
+        orderNo: orderNo || '空单号',
+        customerName,
+        currentLoc: uniqueLocs.join(', '),
+        grade: uniqueGrades.join('/'),
+        power: uniquePowers.join('/'),
+        sameOrderTotalBoxes,
+        sameOrderLocations
+      };
+    });
+  }, [parsedBoxQueries, unifiedInventoryIndex, orderCustomerMap]);
+
+  const boxLookupStats = useMemo(() => {
+    const matched = boxLookupResults.filter(r => r.found);
+    const uniqueOrders = new Set(
+      matched
+        .map(r => r.orderNo)
+        .filter(o => o && o !== '空单号' && o !== '-')
+    );
+    return {
+      total: boxLookupResults.length,
+      matchedCount: matched.length,
+      notFoundCount: boxLookupResults.length - matched.length,
+      uniqueOrderCount: uniqueOrders.size
+    };
+  }, [boxLookupResults]);
+
+  const exportBoxLookupToExcel = async () => {
+    if (boxLookupResults.length === 0) {
+      setError('No box lookup results to export / 请先输入待查询的箱号');
+      return;
+    }
+
+    try {
+      const workbook = new ExcelJS.Workbook();
+
+      // Sheet 1: Box & Order Lookup (按查询箱号逐行汇总)
+      const lookupSheet = workbook.addWorksheet('Box & Order Lookup');
+      lookupSheet.columns = [
+        { header: 'No.', key: 'index', width: 8 },
+        { header: 'Query Box No.', key: 'queryBoxNo', width: 24 },
+        { header: 'Status', key: 'status', width: 14 },
+        { header: 'Current Loc', key: 'currentLoc', width: 15 },
+        { header: 'Grade', key: 'grade', width: 10 },
+        { header: 'Power', key: 'power', width: 12 },
+        { header: 'Work Order No.', key: 'orderNo', width: 22 },
+        { header: 'Customer Name', key: 'customerName', width: 26 },
+        { header: 'Same-Order Total', key: 'sameOrderTotal', width: 18 },
+        { header: 'Same-Order Stored Locations', key: 'sameOrderLocations', width: 52 }
+      ];
+
+      const h1 = lookupSheet.getRow(1);
+      h1.height = 30;
+      h1.eachCell((cell) => {
+        cell.font = { name: 'Arial', bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      });
+
+      boxLookupResults.forEach((item, idx) => {
+        const custDisplay = !item.found
+          ? '-'
+          : (item.customerName === '未映射客户' || !item.customerName ? 'Unmapped Customer' : item.customerName);
+        const orderDisplay = !item.found
+          ? '-'
+          : (item.orderNo === '空单号' || !item.orderNo ? 'No Work Order' : item.orderNo);
+        const powerDisplay = !item.found
+          ? '-'
+          : (item.power === '未知' || !item.power ? 'Unknown' : item.power);
+        const locsText = !item.found
+          ? 'Not Found in Current Stock'
+          : item.sameOrderLocations.length > 0
+            ? item.sameOrderLocations.map(l => `${l.location} (${l.count} ${l.count === 1 ? 'box' : 'boxes'})`).join(', ')
+            : `${item.currentLoc} (1 box)`;
+
+        const row = lookupSheet.addRow({
+          index: idx + 1,
+          queryBoxNo: item.queryBoxNo,
+          status: item.found ? 'Found' : 'Not Found',
+          currentLoc: item.currentLoc,
+          grade: item.grade,
+          power: powerDisplay,
+          orderNo: orderDisplay,
+          customerName: custDisplay,
+          sameOrderTotal: item.found ? item.sameOrderTotalBoxes : 0,
+          sameOrderLocations: locsText
+        });
+        row.height = 22;
+
+        row.eachCell((cell, colNumber) => {
+          cell.font = {
+            name: 'Arial',
+            size: 9,
+            color: { argb: !item.found && colNumber === 3 ? 'FFDC2626' : 'FF1E293B' },
+            bold: colNumber === 2 || colNumber === 7 || (colNumber === 3 && !item.found)
+          };
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: (colNumber === 1 || colNumber === 3 || colNumber === 4 || colNumber === 5 || colNumber === 6 || colNumber === 9) ? 'center' : 'left',
+            wrapText: colNumber === 10
+          };
+          cell.border = {
+            top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+            bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+            left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+            right: { style: 'thin', color: { argb: 'FFE2E8F0' } }
+          };
+        });
+
+        if (item.found) {
+          row.getCell('status').font = { name: 'Arial', size: 9, bold: true, color: { argb: 'FF059669' } };
+          row.getCell('status').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+        } else {
+          row.getCell('status').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF2F2' } };
+        }
+      });
+
+      // Sheet 2: Order Location Detail (按工单 + 库位展开当前全库分布明细)
+      const detailSheet = workbook.addWorksheet('Order Location Detail');
+      detailSheet.columns = [
+        { header: 'No.', key: 'index', width: 8 },
+        { header: 'Work Order No.', key: 'orderNo', width: 22 },
+        { header: 'Customer Name', key: 'customerName', width: 26 },
+        { header: 'Location', key: 'location', width: 14 },
+        { header: 'Boxes at Loc', key: 'count', width: 15 },
+        { header: 'Order Total', key: 'orderTotal', width: 14 },
+        { header: 'Grade(s)', key: 'grades', width: 14 },
+        { header: 'Power(s)', key: 'powers', width: 18 },
+        { header: 'Box Numbers at Loc', key: 'boxNos', width: 52 }
+      ];
+
+      const h2 = detailSheet.getRow(1);
+      h2.height = 30;
+      h2.eachCell((cell) => {
+        cell.font = { name: 'Arial', bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF334155' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      });
+
+      const seenOrders = new Set<string>();
+      let detailRowIdx = 1;
+      boxLookupResults.forEach((item) => {
+        if (!item.found || !item.orderNo || item.orderNo === '空单号' || seenOrders.has(item.orderNo)) {
+          return;
+        }
+        seenOrders.add(item.orderNo);
+
+        const custDisplay = (item.customerName === '未映射客户' || !item.customerName)
+          ? 'Unmapped Customer'
+          : item.customerName;
+
+        item.sameOrderLocations.forEach((locStat) => {
+          const r = detailSheet.addRow({
+            index: detailRowIdx++,
+            orderNo: item.orderNo,
+            customerName: custDisplay,
+            location: locStat.location,
+            count: locStat.count,
+            orderTotal: item.sameOrderTotalBoxes,
+            grades: locStat.grades.join(', ') || '-',
+            powers: locStat.powers.join(', ') || '-',
+            boxNos: locStat.boxNos.join(', ')
+          });
+          r.height = 22;
+          r.eachCell((cell, col) => {
+            cell.font = { name: 'Arial', size: 9, bold: col === 2 || col === 4 };
+            cell.alignment = {
+              vertical: 'middle',
+              horizontal: (col === 1 || col === 4 || col === 5 || col === 6 || col === 7) ? 'center' : 'left',
+              wrapText: col === 9
+            };
+            cell.border = {
+              top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+              bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+              left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+              right: { style: 'thin', color: { argb: 'FFE2E8F0' } }
+            };
+          });
+        });
+      });
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      saveAs(blob, `Box_Order_Lookup_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      setSaveSuccess('Exported: Box_Order_Lookup.xlsx');
+      setTimeout(() => setSaveSuccess(null), 3000);
+    } catch (err) {
+      console.error(err);
+      setError('Failed to export box lookup report / 导出失败');
+    }
+  };
+
   // 非A级品筛选与搜索数据衍生
   const filteredNonAGradeList = nonAGradeList.filter(item => {
     if (nonAGradeFilter === 'B' && item.grade !== 'B') return false;
@@ -2741,12 +3282,15 @@ export default function App() {
         });
       };
 
+      const validIncludedTotal = totalRowsRaw - auditReport.zeroBarcodeBreakdown.total;
+      const uniqueBoxCount = Math.max(0, validIncludedTotal - auditReport.duplicateRowCount);
+
       addSummaryRow('1. Raw Imported Rows', `${totalRowsRaw}`, 'Total physical rows in source Excel');
-      addSummaryRow('2. Zero-Barcode Filtered', `-${auditReport.zeroBarcodeBreakdown.total}`, 'Explicit 0 barcode rows excluded');
-      addSummaryRow('3. Valid Boxes Included', `${totalRowsRaw - auditReport.zeroBarcodeBreakdown.total}`, 'Formula: 7,380 - 23 = 7,357 boxes');
+      addSummaryRow('2. Zero-Barcode Filtered', `-${auditReport.zeroBarcodeBreakdown.total}`, `Explicit 0 barcode rows excluded (A: ${auditReport.zeroBarcodeBreakdown.gradeA}, Non-A: ${auditReport.zeroBarcodeBreakdown.gradeNonA})`);
+      addSummaryRow('3. Valid Boxes Included', `${validIncludedTotal}`, `Formula: ${totalRowsRaw} - ${auditReport.zeroBarcodeBreakdown.total} = ${validIncludedTotal} boxes`);
       addSummaryRow('   ├─ Grade-A Boxes', `${data.length}`, 'Included in primary warehouse analytics');
       addSummaryRow('   └─ Non-A Grade (B/F/R)', `${nonAGradeCount}`, 'Managed & exported independently');
-      addSummaryRow('4. 8-Box Gap Diagnostics', 'Gap: 8 Boxes', '7,372 - 23 = 7,349 vs 7,357; 7,380 - 7,372 = 8 rows gap in raw table');
+      addSummaryRow('4. Deduplicated Box Count', `${uniqueBoxCount}`, `${validIncludedTotal} valid rows - ${auditReport.duplicateRowCount} duplicate rows = ${uniqueBoxCount} unique boxes`);
       addSummaryRow('5. Duplicate Box Rows', `${auditReport.duplicateRowCount}`, auditReport.duplicateRowCount > 0 ? `${auditReport.duplicateBoxes.length} box numbers appeared multiple times` : 'None');
       addSummaryRow('6. Blank Box Rows', `${auditReport.emptyBoxRows.length}`, auditReport.emptyBoxRows.length > 0 ? `Rows: ${auditReport.emptyBoxRows.map(x => x.rowIdx).join(', ')}` : 'None');
       addSummaryRow('7. Unassigned Loc Rows', `${auditReport.emptyLocRows.length}`, auditReport.emptyLocRows.length > 0 ? `Rows: ${auditReport.emptyLocRows.map(x => x.rowIdx).join(', ')}` : 'None');
@@ -2839,6 +3383,8 @@ export default function App() {
   };
 
   const reset = () => {
+    dataRef.current = [];
+    nonAGradeListRef.current = [];
     setData([]);
     setResults([]);
     setMixedPowerAlerts([]);
@@ -2854,6 +3400,8 @@ export default function App() {
     setTotalRowsRaw(0);
     setNonAGradeCount(0);
     setZeroBarcodeCount(0);
+    setBoxLookupInput('');
+    setCommittedBoxLookupInput('');
     setError(null);
   };
 
@@ -3047,7 +3595,7 @@ export default function App() {
                           className="w-full py-1.5 px-2 bg-indigo-950/70 hover:bg-indigo-900 text-indigo-200 rounded-lg text-[9px] font-bold border border-indigo-700/60 flex items-center justify-center gap-1.5 transition-colors shadow-sm mt-1 group"
                         >
                           <HelpCircle className="w-3 h-3 text-indigo-400 group-hover:scale-110 transition-transform" />
-                          Audit & Diagnostics (8-Box Gap)
+                          Audit & Diagnostics (数据审计)
                         </button>
                       </div>
 
@@ -3608,13 +4156,13 @@ export default function App() {
                     </h3>
                   </div>
 
-                  <div className="flex items-center gap-3 self-start sm:self-auto">
+                  <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
                     {/* Tab Segment Controller */}
-                    <div className="flex bg-slate-100 p-1 rounded-xl">
+                    <div className="flex flex-wrap bg-slate-100 p-1 rounded-xl gap-0.5">
                       <button 
                         onClick={() => setActiveTab('location')}
                         className={cn(
-                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5",
+                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
                           activeTab === 'location' ? "bg-white text-slate-950 shadow-sm" : "text-slate-500 hover:text-slate-900"
                         )}
                       >
@@ -3624,7 +4172,7 @@ export default function App() {
                       <button 
                         onClick={() => setActiveTab('customer')}
                         className={cn(
-                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5",
+                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
                           activeTab === 'customer' ? "bg-white text-slate-950 shadow-sm" : "text-slate-500 hover:text-slate-900"
                         )}
                       >
@@ -3634,7 +4182,7 @@ export default function App() {
                       <button 
                         onClick={() => setActiveTab('correction')}
                         className={cn(
-                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap",
+                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
                           activeTab === 'correction' ? "bg-white text-slate-950 shadow-sm" : "text-slate-500 hover:text-slate-900"
                         )}
                       >
@@ -3644,7 +4192,7 @@ export default function App() {
                       <button 
                         onClick={() => setActiveTab('nonA')}
                         className={cn(
-                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap relative",
+                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 relative",
                           activeTab === 'nonA' ? "bg-purple-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-900"
                         )}
                       >
@@ -3652,12 +4200,22 @@ export default function App() {
                         Non-A Grade (非A级)
                         {nonAGradeList.length > 0 && (
                           <span className={cn(
-                            "px-1.5 py-0.2 rounded-full text-[9px] font-mono font-bold ml-0.5",
+                            "px-1.5 py-0.2 rounded-full text-[9px] font-mono font-bold ml-0.5 tabular-nums",
                             activeTab === 'nonA' ? "bg-white text-purple-700" : "bg-purple-100 text-purple-700"
                           )}>
                             {nonAGradeList.length}
                           </span>
                         )}
+                      </button>
+                      <button 
+                        onClick={() => setActiveTab('boxLookup')}
+                        className={cn(
+                          "px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
+                          activeTab === 'boxLookup' ? "bg-blue-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-900"
+                        )}
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        Box Lookup (箱号查询)
                       </button>
                     </div>
 
@@ -3675,7 +4233,7 @@ export default function App() {
                             exportNonAGradeToExcel
                           }
                           className={cn(
-                            "px-3 py-1.5 rounded-xl border transition-colors flex items-center gap-1.5 shrink-0 text-xs font-bold shadow-sm",
+                            "px-3 py-1.5 rounded-xl border transition-colors flex items-center gap-1.5 shrink-0 text-xs font-bold shadow-sm whitespace-nowrap",
                             activeTab === 'nonA'
                               ? "bg-purple-600 hover:bg-purple-500 text-white border-purple-600"
                               : "bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200"
@@ -3689,6 +4247,93 @@ export default function App() {
                     )}
                   </div>
                 </div>
+
+                {/* Box Lookup Search Bar */}
+                {activeTab === 'boxLookup' && (
+                  <div className="bg-slate-50/70 border-b border-slate-200 px-6 py-4 flex flex-col gap-3 shrink-0">
+                    <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+                      <div className="flex-1 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label htmlFor="box-lookup-textarea" className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                            <Search className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Box No. Lookup / 输入箱号查询（支持单个或批量粘贴）</span>
+                          </label>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums flex items-center gap-2">
+                            <span>Stock Indexed: {unifiedInventoryIndex.totalCount}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Queried: {boxLookupStats.total}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-emerald-700 font-semibold">Found: {boxLookupStats.matchedCount}</span>
+                            {boxLookupStats.notFoundCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-rose-600 font-semibold">Not Found: {boxLookupStats.notFoundCount}</span>
+                              </>
+                            )}
+                            {boxLookupStats.uniqueOrderCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-blue-700 font-semibold">Orders: {boxLookupStats.uniqueOrderCount}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <textarea
+                          id="box-lookup-textarea"
+                          rows={3}
+                          value={boxLookupInput}
+                          onChange={(e) => setBoxLookupInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              handleBoxLookupFind();
+                            }
+                          }}
+                          placeholder="输入单个箱号，或从 Excel 直接复制多行箱号粘贴至此，点击右侧 Find 查询（支持换行、空格、逗号、分号分隔）..."
+                          className="w-full px-3.5 py-2.5 text-xs font-mono bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder:text-slate-400 resize-y min-h-[72px]"
+                        />
+                      </div>
+
+                      <div className="flex md:flex-col items-center md:items-stretch gap-2 shrink-0 md:pt-6">
+                        <button
+                          onClick={handleBoxLookupFind}
+                          disabled={!boxLookupInput.trim() || unifiedInventoryIndex.totalCount === 0}
+                          className={cn(
+                            "px-4 py-2 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shadow-sm",
+                            boxLookupInput.trim() && unifiedInventoryIndex.totalCount > 0
+                              ? "bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+                              : "bg-slate-200 text-slate-400 cursor-not-allowed"
+                          )}
+                        >
+                          <Search className="w-3.5 h-3.5" />
+                          <span>Find (查询)</span>
+                        </button>
+                        <button
+                          onClick={exportBoxLookupToExcel}
+                          disabled={boxLookupResults.length === 0}
+                          className={cn(
+                            "px-4 py-2 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shadow-sm border",
+                            boxLookupResults.length > 0
+                              ? "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 cursor-pointer"
+                              : "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
+                          )}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Export Excel (导出)</span>
+                        </button>
+                        {(boxLookupInput || committedBoxLookupInput) && (
+                          <button
+                            onClick={handleBoxLookupClear}
+                            className="px-4 py-1.5 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Clear (清空)</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Non-A Grade Filter Bar */}
                 {activeTab === 'nonA' && (
@@ -4023,7 +4668,11 @@ export default function App() {
                                   ) : (
                                     <span className={cn(
                                       "font-bold font-mono flex items-center gap-1 text-xs",
-                                      row.recommendedLoc === '无可用库位 (No Match)' || row.recommendedLoc.includes('无') || row.recommendedLoc.includes('No') ? "text-slate-400" : "text-emerald-600"
+                                      row.recommendedLoc.includes('Pending') || row.recommendedLoc.includes('暂不推荐')
+                                        ? "text-amber-600"
+                                        : row.recommendedLoc === '无可用库位 (No Match)' || row.recommendedLoc.includes('无') || row.recommendedLoc.includes('No')
+                                          ? "text-slate-400"
+                                          : "text-emerald-600"
                                     )}>
                                       <ArrowRight className="w-3 h-3" />
                                       {row.recommendedLoc}
@@ -4049,7 +4698,7 @@ export default function App() {
                           )}
                         </tbody>
                       </>
-                    ) : (
+                    ) : activeTab === 'nonA' ? (
                       /* activeTab === 'nonA' */
                       <>
                         <thead className="sticky top-0 bg-white/95 backdrop-blur-sm z-10 border-b border-purple-100 shadow-sm shadow-purple-50">
@@ -4132,6 +4781,147 @@ export default function App() {
                                 </div>
                               </td>
                             </tr>
+                          )}
+                        </tbody>
+                      </>
+                    ) : (
+                      /* activeTab === 'boxLookup' */
+                      <>
+                        <thead className="sticky top-0 bg-white/95 backdrop-blur-sm z-10 border-b border-slate-200">
+                          <tr className="text-left text-slate-500 text-[11px] font-semibold">
+                            <th className="pl-6 pr-3 py-3.5 w-14">No.</th>
+                            <th className="px-4 py-3.5">Query Box No. (查询箱号)</th>
+                            <th className="px-4 py-3.5">Work Order (工单号)</th>
+                            <th className="px-4 py-3.5">Customer (客户名称)</th>
+                            <th className="px-4 py-3.5 text-center">Current Loc (当前库位)</th>
+                            <th className="px-4 py-3.5 pr-6">Same-Order Locations (同工单已存库位分布)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
+                          {unifiedInventoryIndex.totalCount === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="px-8 py-24 text-center">
+                                <div className="flex flex-col items-center justify-center max-w-sm mx-auto">
+                                  <div className="w-12 h-12 bg-slate-100 text-slate-400 rounded-full flex items-center justify-center mb-3">
+                                    <Upload className="w-6 h-6" />
+                                  </div>
+                                  <p className="text-xs font-bold text-slate-800">请先载入主库存 Excel 数据</p>
+                                  <p className="text-[11px] text-slate-400 mt-1">
+                                    上传主库存表后，即可输入一个或多个箱号查询对应工单、客户及同工单库位分布。
+                                  </p>
+                                </div>
+                              </td>
+                            </tr>
+                          ) : boxLookupResults.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="px-8 py-24 text-center">
+                                <div className="flex flex-col items-center justify-center max-w-md mx-auto">
+                                  <div className="w-12 h-12 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mb-3">
+                                    <Search className="w-6 h-6" />
+                                  </div>
+                                  <p className="text-xs font-bold text-slate-800">输入箱号并点击 Find 查询</p>
+                                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                                    在上方输入框输入单个或粘贴多个箱号，点击右侧 <span className="font-bold text-blue-600">Find (查询)</span> 按钮即可在下方显示工单号、客户名称及同工单库位分布；需要下载时点击 Export Excel。
+                                  </p>
+                                </div>
+                              </td>
+                            </tr>
+                          ) : (
+                            boxLookupResults.map((item, i) => (
+                              <tr
+                                key={`${item.queryBoxNo}-${i}`}
+                                className="hover:bg-slate-50/70 transition-colors"
+                              >
+                                <td className="pl-6 pr-3 py-3 font-mono tabular-nums font-bold text-slate-400">
+                                  {String(i + 1).padStart(2, '0')}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div className="font-mono tabular-nums font-bold text-slate-900">
+                                    {item.queryBoxNo}
+                                  </div>
+                                  {item.found ? (
+                                    <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                                      Grade {item.grade} · P: {item.power === '未知' ? 'Unknown' : item.power}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[11px] text-rose-600 font-semibold mt-0.5">
+                                      Not Found (未在当前库存找到)
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 font-mono tabular-nums font-semibold text-slate-800">
+                                  {item.found ? (
+                                    item.orderNo === '空单号' ? (
+                                      <span className="text-slate-400 italic font-sans font-normal">No Work Order</span>
+                                    ) : (
+                                      item.orderNo
+                                    )
+                                  ) : (
+                                    <span className="text-slate-300">-</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3">
+                                  {item.found ? (
+                                    <span
+                                      className={cn(
+                                        "font-semibold block max-w-[180px] truncate",
+                                        item.customerName === '未映射客户' ? "text-slate-400 italic font-normal" : "text-slate-900"
+                                      )}
+                                      title={item.customerName}
+                                    >
+                                      {item.customerName === '未映射客户' ? 'Unmapped Customer' : item.customerName}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-300">-</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 text-center">
+                                  {item.found ? (
+                                    <span className="font-mono tabular-nums font-bold text-slate-800">
+                                      {item.currentLoc}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-300">-</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 pr-6">
+                                  {!item.found ? (
+                                    <span className="text-slate-400 text-[11px]">-</span>
+                                  ) : item.sameOrderLocations.length > 0 ? (
+                                    <div className="space-y-1">
+                                      <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                        Total {item.sameOrderTotalBoxes} {item.sameOrderTotalBoxes === 1 ? 'box' : 'boxes'} · {item.sameOrderLocations.length} {item.sameOrderLocations.length === 1 ? 'location' : 'locations'}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {item.sameOrderLocations.map((locStat) => {
+                                          const isCurrentLoc = item.matchedBoxes.some(m => m.location === locStat.location);
+                                          return (
+                                            <span
+                                              key={locStat.location}
+                                              className={cn(
+                                                "inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono tabular-nums",
+                                                isCurrentLoc
+                                                  ? "bg-blue-50 border-blue-200 text-blue-800 font-bold"
+                                                  : "bg-slate-50 border-slate-200 text-slate-700 font-medium"
+                                              )}
+                                              title={`库位 ${locStat.location}: ${locStat.count}箱 (箱号: ${locStat.boxNos.slice(0, 10).join(', ')}${locStat.boxNos.length > 10 ? '...' : ''})`}
+                                            >
+                                              <span>{locStat.location}</span>
+                                              <span className="text-slate-400">·</span>
+                                              <span>{locStat.count}箱</span>
+                                            </span>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400 text-[11px]">
+                                      {item.currentLoc} (仅此箱 / 无有效工单归并)
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
                           )}
                         </tbody>
                       </>
@@ -4292,13 +5082,13 @@ export default function App() {
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
-                      Reconciliation & Audit Diagnostics (8箱差异深度溯源与诊断)
-                      <span className="px-2 py-0.5 rounded-full text-xs bg-indigo-100 text-indigo-700 font-mono font-bold">
-                        Variance: 8 Boxes (差异 8 箱)
+                      Reconciliation & Audit Diagnostics (数据对账与差异溯源诊断)
+                      <span className="px-2 py-0.5 rounded-full text-xs bg-indigo-100 text-indigo-700 font-mono font-bold tabular-nums">
+                        {auditReport ? `Dup: ${auditReport.duplicateRowCount} · Blank: ${auditReport.emptyBoxRows.length}` : 'Active'}
                       </span>
                     </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Full audit reconciliation: {totalRowsRaw} raw rows vs 7,372 subtotal vs {totalRowsRaw - zeroBarcodeCount} valid boxes
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      Full audit reconciliation: {totalRowsRaw.toLocaleString()} raw rows - {zeroBarcodeCount.toLocaleString()} zero-barcode = {(totalRowsRaw - zeroBarcodeCount).toLocaleString()} valid boxes
                     </p>
                   </div>
                 </div>
@@ -4334,46 +5124,43 @@ export default function App() {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-center font-mono">
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-center font-mono tabular-nums">
                     <div className="bg-slate-800/80 p-3 rounded-xl border border-slate-700">
                       <span className="text-[10px] text-slate-400 block font-sans">① Raw Data Rows (源表总行)</span>
-                      <span className="text-xl font-bold text-white mt-1 block">{totalRowsRaw}</span>
+                      <span className="text-xl font-bold text-white mt-1 block">{totalRowsRaw.toLocaleString()}</span>
                       <span className="text-[9px] text-slate-400 block mt-1">Excel physical rows</span>
                     </div>
                     <div className="bg-orange-950/60 p-3 rounded-xl border border-orange-800/80">
                       <span className="text-[10px] text-orange-300 block font-sans">② Col S=0 Filtered (S列0条码)</span>
-                      <span className="text-xl font-bold text-orange-400 mt-1 block">-{zeroBarcodeCount}</span>
+                      <span className="text-xl font-bold text-orange-400 mt-1 block">-{zeroBarcodeCount.toLocaleString()}</span>
                       <span className="text-[9px] text-orange-300/80 block mt-1">Excluded empty rows</span>
                     </div>
                     <div className="bg-emerald-950/60 p-3 rounded-xl border border-emerald-800/80">
                       <span className="text-[10px] text-emerald-300 block font-sans">③ Valid Included Boxes (有效总箱数)</span>
-                      <span className="text-xl font-bold text-emerald-400 mt-1 block">{totalRowsRaw - zeroBarcodeCount}</span>
-                      <span className="text-[9px] text-emerald-300/80 block mt-1">7,380 - 23 = 7,357</span>
+                      <span className="text-xl font-bold text-emerald-400 mt-1 block">{(totalRowsRaw - zeroBarcodeCount).toLocaleString()}</span>
+                      <span className="text-[9px] text-emerald-300/80 block mt-1">{totalRowsRaw.toLocaleString()} - {zeroBarcodeCount.toLocaleString()} = {(totalRowsRaw - zeroBarcodeCount).toLocaleString()}</span>
                     </div>
                     <div className="bg-purple-950/60 p-3 rounded-xl border border-purple-800/80">
                       <span className="text-[10px] text-purple-300 block font-sans">④ Grade A + Non-A (品级构成)</span>
-                      <span className="text-lg font-bold text-purple-300 mt-1 block">{data.length} + {nonAGradeCount}</span>
-                      <span className="text-[9px] text-purple-300/80 block mt-1">6,879 (A) + 478 (Non-A) = 7,357</span>
+                      <span className="text-lg font-bold text-purple-300 mt-1 block">{data.length.toLocaleString()} + {nonAGradeCount.toLocaleString()}</span>
+                      <span className="text-[9px] text-purple-300/80 block mt-1">{data.length.toLocaleString()} (A) + {nonAGradeCount.toLocaleString()} (Non-A) = {(data.length + nonAGradeCount).toLocaleString()}</span>
                     </div>
                   </div>
 
-                  {/* Root Cause Explanation */}
+                  {/* Dynamic Reconciliation Summary */}
                   <div className="bg-indigo-950/50 border border-indigo-700/60 rounded-xl p-3.5 text-xs text-indigo-200 space-y-1.5 leading-relaxed font-sans">
                     <p className="font-bold text-indigo-300 flex items-center gap-1.5 text-sm">
                       <Info className="w-4 h-4 text-indigo-400 shrink-0" />
-                      Root Cause Analysis (差异根本原因分析):
+                      Dynamic Reconciliation Summary (当前文件对账明细):
                     </p>
                     <p>
-                      • <strong>Reported 7,349 Boxes:</strong> Calculated from <code className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-300 font-mono">7,372 - 23 = 7,349</code> (deducting 23 from previous table subtotal of 7,372).
+                      • <strong>Valid Box Equation (有效箱闭环):</strong> <code className="bg-slate-800 px-1.5 py-0.5 rounded text-emerald-300 font-mono">{totalRowsRaw.toLocaleString()} (Raw) - {zeroBarcodeCount.toLocaleString()} (Barcode=0) = {(totalRowsRaw - zeroBarcodeCount).toLocaleString()}</code> = <code className="bg-slate-800 px-1.5 py-0.5 rounded text-purple-300 font-mono">{data.length.toLocaleString()} (Grade A) + {nonAGradeCount.toLocaleString()} (Non-A)</code>.
                     </p>
                     <p>
-                      • <strong>Actual 7,357 Boxes:</strong> Calculated from <code className="bg-slate-800 px-1.5 py-0.5 rounded text-emerald-300 font-mono">7,380 - 23 = 7,357</code> (deducting 23 from full raw dataset of 7,380 rows).
+                      • <strong>Unique vs Row Count (去重差额排查):</strong> Found <code className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-300 font-mono">{auditReport?.duplicateRowCount || 0}</code> duplicate row(s) across <code className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-300 font-mono">{auditReport?.duplicateBoxes.length || 0}</code> box number(s); unique box count is <code className="bg-slate-800 px-1.5 py-0.5 rounded text-white font-mono">{Math.max(0, (totalRowsRaw - zeroBarcodeCount) - (auditReport?.duplicateRowCount || 0)).toLocaleString()}</code>.
                     </p>
                     <p>
-                      • <strong>Net Difference:</strong> <code className="bg-slate-800 px-1.5 py-0.5 rounded text-white font-mono">7,357 - 7,349 = (7,380 - 23) - (7,372 - 23) = 7,380 - 7,372 = 8 Boxes</code>.
-                    </p>
-                    <p className="text-emerald-300 font-medium">
-                      👉 <strong>Conclusion (结论):</strong> The 6,879 Grade-A + 478 Non-A = 7,357 boxes strictly exclude all 23 invalid rows. The 8-box gap arose because the previous 7,372 subtotal had already omitted 8 source rows before deduction.
+                      • <strong>Data Completeness (完整性提示):</strong> Blank Box No. rows: <code className="bg-slate-800 px-1.5 py-0.5 rounded text-white font-mono">{auditReport?.emptyBoxRows.length || 0}</code> · Blank / TBD Location rows: <code className="bg-slate-800 px-1.5 py-0.5 rounded text-white font-mono">{auditReport?.emptyLocRows.length || 0}</code>.
                     </p>
                   </div>
                 </div>
@@ -4490,7 +5277,7 @@ export default function App() {
                               <td className="px-3 py-2 text-center">
                                 <span className={cn(
                                   "px-2 py-0.5 rounded text-[10px] font-bold",
-                                  item.grade.toUpperCase().startsWith('A') ? "bg-blue-100 text-blue-800" : "bg-purple-100 text-purple-800"
+                                  isGradeAValue(item.grade) ? "bg-blue-100 text-blue-800" : "bg-purple-100 text-purple-800"
                                 )}>
                                   {item.grade}
                                 </span>
